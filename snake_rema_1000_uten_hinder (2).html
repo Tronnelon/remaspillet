@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Snake – REMA 1000 (lydeffekter + fade-hindrer + KIWI/EXTRA + humor + bevegelig mat)</title>
+  <style>
+    :root{
+      --bg:#0b0f1a; --board:#111726; --grid:#1a2135;
+      --snake:#1034f0; --snake-accent:#ff0033;
+      --kiwi:#7AC943; --extra:#E11D48; --extra-yellow:#FFD43B;
+      --freeze:#7cd0ff; --pallet:#b98952; --shelf:#b08968;
+      --text:#E6EAF2; --muted:#9AA3B2; --bubble:#0f1730; --bubble-border:#233058;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 1200px at 20% 10%, #0f1730 0%, var(--bg) 60%);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+    .wrap{width:min(92vw,820px)}
+    header{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:6px}
+    h1{margin:0;font-size:clamp(20px,4vw,28px)}
+    h1 span{color:var(--snake-accent)}
+    .stats{display:flex;gap:10px;align-items:center}
+    .badge{background:#0f1730;border:1px solid #233058;border-radius:999px;padding:6px 12px;font-weight:600}
+    .controls{display:flex;gap:8px;margin:8px 0 10px;flex-wrap:wrap}
+    button{padding:10px 14px;border-radius:10px;border:1px solid #2a3766;background:#131b31;color:var(--text);font-weight:600;cursor:pointer}
+    button:hover{background:#172243}
+    button:active{transform:translateY(1px)}
+    canvas{width:100%;height:auto;display:block;border-radius:14px;box-shadow:0 10px 30px rgba(0,0,0,.35);background:var(--board)}
+    #bubbleContainer{ text-align:center; min-height:30px; margin:6px 0 6px; }
+    .bubbleBox{ display:inline-block; background:var(--bubble); border:2px solid var(--bubble-border); border-radius:10px; padding:6px 12px; color:#e6edf6; font-weight:600; font-size:14px; max-width:90%; }
+    footer{color:var(--muted);font-size:12px;margin-top:8px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Snake – <span>REMA 1000</span></h1>
+      <div class="stats">
+        <div class="badge">Poeng: <span id="score">0</span></div>
+        <div class="badge">Rekord: <span id="hiscore">0</span></div>
+        <div class="badge">Fart: <span id="speed">1x</span></div>
+        <button id="btnSound">🔈 Lyd: På</button>
+      </div>
+    </header>
+    <div id="bubbleContainer"></div>
+    <div class="controls">
+      <button id="btnStart">Start / Restart</button>
+      <button id="btnPause">Pause</button>
+    </div>
+    <canvas id="game" width="600" height="600" aria-label="Snake-brett" role="img"></canvas>
+    <footer>Hindrer (vegger ≤10 ruter, frysedisk, paller) står ~10s. Nytt hinder fader inn på 2s. Mat: KIWI (+1) og EXTRA (+2) – disse flytter seg litt hvert 3. sekund. REMA-humor dukker opp underveis.</footer>
+  </div>
+
+  <script>
+    // ====== WebAudio lyder ======
+    let audioCtx=null, soundOn=true; 
+    function ensureAudio(){ if(!audioCtx){ const AC=window.AudioContext||window.webkitAudioContext; if(AC) audioCtx=new AC(); } }
+    function beep(freq=440, dur=0.12, type='square', gain=0.06){ if(!soundOn||!audioCtx) return; const t=audioCtx.currentTime; const o=audioCtx.createOscillator(); const g=audioCtx.createGain(); o.type=type; o.frequency.value=freq; g.gain.setValueAtTime(0,t); g.gain.linearRampToValueAtTime(gain, t+0.01); g.gain.exponentialRampToValueAtTime(1e-4, t+dur); o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t+dur+0.03); }
+    const SFX={ start(){[330,392,494].forEach((f,i)=>setTimeout(()=>beep(f,0.09,'square',0.05),i*90));}, eatK(){beep(680,0.07,'square',0.05);}, eatE(){beep(520,0.06,'square',0.05); setTimeout(()=>beep(760,0.06,'square',0.05),70);}, over(){[392,330,262].forEach((f,i)=>setTimeout(()=>beep(f,0.12,'sawtooth',0.06),i*120));} };
+
+    // ====== Canvas/konstanter ======
+    const canvas=document.getElementById('game');
+    const ctx=canvas.getContext('2d');
+    const TILE=24, COLS=Math.floor(canvas.width/TILE), ROWS=Math.floor(canvas.height/TILE);
+    const CSS=(v)=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+    const COLORS={bg:CSS('--board')||'#111726', grid:CSS('--grid')||'#1a2135', snake:CSS('--snake')||'#1034f0', snakeAccent:CSS('--snake-accent')||'#ff0033', kiwi:CSS('--kiwi')||'#7AC943', extra:CSS('--extra')||'#E11D48', extraY:CSS('--extra-yellow')||'#FFD43B', shelf:CSS('--shelf')||'#b08968', freeze:CSS('--freeze')||'#7cd0ff', pallet:CSS('--pallet')||'#b98952'};
+
+    const scoreEl=document.getElementById('score');
+    const hiscoreEl=document.getElementById('hiscore');
+    const speedEl=document.getElementById('speed');
+    const bubbleCont=document.getElementById('bubbleContainer');
+    let hiscore=Number(localStorage.getItem('rema-snake-hiscore')||0); hiscoreEl.textContent=hiscore;
+
+    // ====== Spilltilstand ======
+    let snake, dir, pendingDir, running=false, pause=false, speed=8;
+    const TARGET_KIWI=3, TARGET_EXTRA=2; // flere matbiter samtidig
+    let foods=[]; // {x,y,type:'KIWI'|'EXTRA'}
+
+    // ====== Hinder-system ======
+    const MAX_SEG_LEN=10, ACTIVE_SECS=10, FADE_SECS=2; 
+    const groups={ shelf:{current:null,incoming:null,changedAt:0}, freezer:{current:null,incoming:null,changedAt:0}, pallets:{current:null,incoming:null,changedAt:0} };
+
+    function newSegment(kind){
+      if(kind==='shelf'){
+        const len=4+Math.floor(Math.random()*(MAX_SEG_LEN-3));
+        const y=Math.floor(Math.random()*ROWS);
+        const x=Math.floor(Math.random()*(COLS-len));
+        const cells=[]; for(let i=0;i<len;i++) cells.push({x:x+i,y});
+        return {cells, alpha:0, collidable:false, color:COLORS.shelf};
+      }
+      if(kind==='freezer'){
+        const len=3+Math.floor(Math.random()*(MAX_SEG_LEN-2));
+        const x=Math.floor(Math.random()*COLS);
+        const y=Math.floor(Math.random()*(ROWS-len));
+        const cells=[]; for(let i=0;i<len;i++) cells.push({x, y:y+i});
+        return {cells, alpha:0, collidable:false, color:COLORS.freeze};
+      }
+      if(kind==='pallets'){
+        const count=2+Math.floor(Math.random()*2);
+        const cells=[]; for(let k=0;k<count;k++){ const px=Math.floor(Math.random()*(COLS-2)), py=Math.floor(Math.random()*(ROWS-2)); for(let dy=0;dy<2;dy++) for(let dx=0;dx<2;dx++) cells.push({x:px+dx,y:py+dy}); }
+        return {cells, alpha:0, collidable:false, color:COLORS.pallet};
+      }
+    }
+    function scheduleIfNeeded(groupName, t){
+      const g=groups[groupName];
+      if(!g.current){ g.current=newSegment(groupName); g.current.alpha=1; g.current.collidable=true; g.changedAt=t; return; }
+      if(t - g.changedAt >= ACTIVE_SECS){ if(!g.incoming){ g.incoming=newSegment(groupName); g.current.collidable=false; g.incoming.alpha=0; g.incoming.collidable=false; g.changedAt=t; } }
+    }
+    function updateObstacles(dt, t){
+      scheduleIfNeeded('shelf', t); scheduleIfNeeded('freezer', t); scheduleIfNeeded('pallets', t);
+      const step = dt/FADE_SECS;
+      for(const key of Object.keys(groups)){
+        const g=groups[key];
+        if(g.incoming){ g.incoming.alpha=Math.min(1, g.incoming.alpha+step); g.current.alpha=Math.max(0, g.current.alpha-step); if(g.incoming.alpha>=1){ g.incoming.collidable=true; g.current=null; g.current=g.incoming; g.incoming=null; g.changedAt=t; } }
+      }
+    }
+    function drawObstacles(){
+      for(const key of Object.keys(groups)){
+        const g=groups[key];
+        if(g.current){ ctx.save(); ctx.globalAlpha=g.current.alpha; ctx.fillStyle=g.current.color; g.current.cells.forEach(c=>ctx.fillRect(c.x*TILE+1,c.y*TILE+1,TILE-2,TILE-2)); ctx.restore(); }
+        if(g.incoming){ ctx.save(); ctx.globalAlpha=g.incoming.alpha; ctx.fillStyle=g.incoming.color; g.incoming.cells.forEach(c=>ctx.fillRect(c.x*TILE+1,c.y*TILE+1,TILE-2,TILE-2)); ctx.restore(); }
+      }
+    }
+    function cellBlocked(x,y){
+      for(const key of Object.keys(groups)){
+        const g=groups[key];
+        if(g?.current?.collidable && g.current.cells.some(c=>c.x===x && c.y===y)) return true;
+      }
+      return false;
+    }
+
+    // ====== KIWI/EXTRA mini-logoer ======
+    function drawKiwiMini(x,y,size){
+      const r=Math.max(3,size*0.18); ctx.save();
+      ctx.fillStyle=COLORS.kiwi; roundRect(ctx,x,y,size,size,r,true,false);
+      ctx.fillStyle='#0b2810'; ctx.font=`bold ${Math.floor(size*0.44)}px system-ui`;
+      ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('KIWI', x+size/2, y+size/2);
+      ctx.restore();
+    }
+    function drawExtraMini(x,y,size){
+      const r=Math.max(3,size*0.18);
+      const grd=ctx.createLinearGradient(x,y,x+size,y+size);
+      grd.addColorStop(0, COLORS.extra); grd.addColorStop(1, COLORS.extraY);
+      ctx.save(); ctx.fillStyle=grd; roundRect(ctx,x,y,size,size,r,true,false);
+      ctx.fillStyle='#1b0a0a'; ctx.font=`bold ${Math.floor(size*0.46)}px system-ui`;
+      ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('EX', x+size/2, y+size/2);
+      ctx.restore();
+    }
+
+    // ====== Watermark: stor REMA-«R» ======
+    function drawRemaWatermark(){
+      ctx.save();
+      const s = Math.floor(Math.min(canvas.width, canvas.height) * 0.8);
+      ctx.globalAlpha = 0.06;
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${s}px system-ui`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('R', canvas.width/2, canvas.height/2);
+      ctx.restore();
+    }
+
+    // ====== Humor-bobler (DOM) ======
+    const linesKiwi = [
+      'Grønt og enkelt – sånn liker vi det! 🥝',
+      'KIWI? Vi tar den på strak arm – og lav pris.',
+      'En grønn seier til handlekurven!',
+      'Snill mot lommeboka – og slangen. 💚',
+    ];
+    const linesExtra = [
+      'EXTRA? Vi kaller det bare EKSTRA poeng. 😉',
+      'Rød og gul – men vi holder prisen blå.',
+      'Ekstra lengde på slangen, ikke på prisen!',
+      'Takk for bidraget i priskrigen! 🔥',
+    ];
+    const linesGameOver = [
+      'Ole Robert: Stolt av innsatsen – men du kan enda bedre! 💪',
+      'Game over! Ole Robert klapper – og forventer revansj. 👏',
+      'Sterk runde! Ole Robert nikker, men vil se mer tempo neste gang. 🏁',
+      'Nært! Ole Robert: “Dette tar du neste tur.” 🔁',
+    ];
+    function showBubble(text, dur=3){ bubbleCont.innerHTML=`<div class="bubbleBox">${text}</div>`; if(showBubble.t) clearTimeout(showBubble.t); showBubble.t=setTimeout(()=>{ bubbleCont.innerHTML=''; }, dur*1000); }
+
+    // ====== Snake ======
+    function newGame(){
+      const start={x:Math.floor(COLS/2), y:Math.floor(ROWS/2)};
+      snake=[start,{x:start.x-1,y:start.y},{x:start.x-2,y:start.y}];
+      dir={x:1,y:0}; pendingDir=dir; scoreEl.textContent=0; speed=8; updateSpeedLabel();
+      for(const k of Object.keys(groups)) groups[k]={current:null,incoming:null,changedAt:0};
+      globalTime=0; foods=[]; refillFoods(); running=true; pause=false; if(audioCtx&&soundOn) SFX.start();
+      foodTimer=0;
+      showBubble('REMA-regel #1: Det enkle er ofte det beste.', 3.2);
+    }
+    function updateSpeedLabel(){ const mult=(speed/8).toFixed(1).replace(/\.0$/,''); speedEl.textContent=`${mult}x`; }
+
+    function cellFree(x,y){ return !snake.some(s=>s.x===x&&s.y===y) && !cellBlocked(x,y) && !foods.some(f=>f.x===x&&f.y===y); }
+    function placeOneFood(type){ let tries=0; while(tries++<800){ const x=(Math.random()*COLS)|0, y=(Math.random()*ROWS)|0; if(cellFree(x,y)){ foods.push({x,y,type}); return true; } } return false; }
+    function refillFoods(){ const cK=foods.filter(f=>f.type==='KIWI').length; const cE=foods.filter(f=>f.type==='EXTRA').length; for(let i=cK;i<TARGET_KIWI;i++) placeOneFood('KIWI'); for(let i=cE;i<TARGET_EXTRA;i++) placeOneFood('EXTRA'); }
+
+    function setDir(nx,ny){ if((nx===-dir.x && ny===-dir.y)) return; pendingDir={x:nx,y:ny}; }
+
+    addEventListener('keydown',(e)=>{
+      const k=e.key.toLowerCase(); if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+      if(['arrowup','w'].includes(k) && dir.y===0) setDir(0,-1); else if(['arrowdown','s'].includes(k) && dir.y===0) setDir(0,1);
+      else if(['arrowleft','a'].includes(k) && dir.x===0) setDir(-1,0); else if(['arrowright','d'].includes(k) && dir.x===0) setDir(1,0);
+      else if(k===' '){ pause=!pause; }
+    },{passive:false});
+
+    document.getElementById('btnStart').onclick=()=>{ ensureAudio(); newGame(); };
+    document.getElementById('btnPause').onclick=()=>{ if(running) pause=!pause; };
+    document.getElementById('btnSound').onclick=()=>{ ensureAudio(); soundOn=!soundOn; document.getElementById('btnSound').textContent = soundOn ? '🔈 Lyd: På' : '🔇 Lyd: Av'; };
+
+    // ====== Mat som flytter seg ca. hvert 3. sekund ======
+    let foodTimer = 0; // sekunder mellom flytt
+    function isFoodCellFree(nx, ny){
+      if(nx<0||ny<0||nx>=COLS||ny>=ROWS) return false;
+      if(cellBlocked(nx,ny)) return false;
+      if(snake.some(s=>s.x===nx && s.y===ny)) return false;
+      if(foods.some(f=>f.x===nx && f.y===ny)) return false;
+      return true;
+    }
+    function moveFoodsOnce(){
+      for(const f of foods){
+        const dirs = [ [1,0],[-1,0],[0,1],[0,-1] ];
+        for(let i=dirs.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [dirs[i],dirs[j]]=[dirs[j],dirs[i]]; }
+        for(const [dx,dy] of dirs){
+          const nx=f.x+dx, ny=f.y+dy;
+          if(isFoodCellFree(nx,ny)){ f.x=nx; f.y=ny; break; }
+        }
+      }
+    }
+
+    // Loop
+    let lastMoveTs=null, globalTime=0; // sekunder siden start
+    function loop(ts){ requestAnimationFrame(loop); draw(); if(!running||pause) { lastMoveTs=ts; return; }
+      if(lastMoveTs==null) lastMoveTs=ts; const dtMs=ts-lastMoveTs; if(dtMs<1000/speed) return; lastMoveTs=ts; const dt=dtMs/1000; globalTime+=dt; step(dt); }
+
+    function step(dt){
+      updateObstacles(dt, globalTime);
+      foodTimer += dt; if(foodTimer >= 3){ moveFoodsOnce(); foodTimer = 0; }
+
+      dir=pendingDir; let head={x:snake[0].x+dir.x, y:snake[0].y+dir.y};
+      if(head.x<0||head.y<0||head.x>=COLS||head.y>=ROWS) return gameOver();
+      if(cellBlocked(head.x,head.y)) return gameOver();
+      let ateIndex = foods.findIndex(f=>f.x===head.x && f.y===head.y);
+      const willGrow = ateIndex!==-1;
+      const bodyToCheck=willGrow?snake:snake.slice(0,snake.length-1);
+      if(bodyToCheck.some(s=>s.x===head.x && s.y===head.y)) return gameOver();
+      snake.unshift(head);
+      if(willGrow){
+        const f = foods[ateIndex]; foods.splice(ateIndex,1);
+        const add = (f.type==='KIWI') ? 1 : 2;
+        scoreEl.textContent = Number(scoreEl.textContent) + add;
+        if(audioCtx&&soundOn){ (f.type==='KIWI'?SFX.eatK:SFX.eatE)(); }
+        const line = (f.type==='KIWI'? linesKiwi: linesExtra)[Math.floor(Math.random()*4)];
+        showBubble(line, 2.8);
+        if(Number(scoreEl.textContent)%5===0){ speed=Math.min(22,speed+1); updateSpeedLabel(); }
+        refillFoods();
+      } else { snake.pop(); }
+    }
+
+    function draw(){
+      ctx.fillStyle=COLORS.bg; ctx.fillRect(0,0,canvas.width,canvas.height);
+      drawRemaWatermark();
+      ctx.strokeStyle=COLORS.grid; ctx.lineWidth=1; ctx.beginPath(); for(let x=0;x<=COLS;x++){ ctx.moveTo(x*TILE+0.5,0); ctx.lineTo(x*TILE+0.5,canvas.height);} for(let y=0;y<=ROWS;y++){ ctx.moveTo(0,y*TILE+0.5); ctx.lineTo(canvas.width,y*TILE+0.5);} ctx.stroke();
+      drawObstacles();
+      for(const f of foods){ const x=f.x*TILE, y=f.y*TILE, s=TILE-10; if(f.type==='KIWI') drawKiwiMini(x+5,y+5,s); else drawExtraMini(x+5,y+5,s); }
+      ctx.fillStyle=COLORS.snake; for(const s of snake){ ctx.fillRect(s.x*TILE+2, s.y*TILE+2, TILE-4, TILE-4); }
+      if(snake[0]){ const hx=snake[0].x*TILE, hy=snake[0].y*TILE; ctx.strokeStyle=COLORS.snakeAccent; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(hx+4,hy+4); ctx.lineTo(hx+TILE-4,hy+4); ctx.stroke(); ctx.lineWidth=1; ctx.fillStyle='#fff'; ctx.font='900 12px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('R', hx+TILE/2, hy+TILE/2); }
+    }
+
+    function roundRect(ctx,x,y,w,h,r,fill,stroke){ if(w<2*r) r=w/2; if(h<2*r) r=h/2; ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); if(fill) ctx.fill(); if(stroke) ctx.stroke(); }
+
+    function gameOver(){
+      running=false; hiscore=Math.max(hiscore, Number(scoreEl.textContent)); localStorage.setItem('rema-snake-hiscore', hiscore); hiscoreEl.textContent=hiscore; if(audioCtx&&soundOn) SFX.over();
+      const line = ['Ole Robert: Stolt av innsatsen – men du kan enda bedre! 💪','Game over! Ole Robert klapper – og forventer revansj. 👏','Sterk runde! Ole Robert vil se mer tempo neste gang. 🏁','Nært! Ole Robert: “Dette tar du neste tur.” 🔁'][Math.floor(Math.random()*4)];
+      showBubble(line, 3.2);
+    }
+
+    // Start loop
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
